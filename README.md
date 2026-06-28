@@ -37,6 +37,8 @@ mod author explicitly warned against MP use.
   tops them up the moment any ammo or countermeasure count drops below full. Useful for sustained
   fire drills without ever seeing a reload.
 
+https://github.com/user-attachments/assets/b87d3128-1072-47f8-84f7-41e2634894b1
+
 ---
 
 ## Install
