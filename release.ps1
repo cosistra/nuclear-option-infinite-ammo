@@ -26,8 +26,17 @@
     makes a new compatibility claim", so the script also PRs the NOMNOM manifest. Omit when the
     game version is unchanged and let NOMNOM's auto-update job do the work.
 
+    Note that gameVersion is metadata only - NOModManifestHandler's Artifact model does not even
+    deserialize the field, so a wrong value misleads humans reading the listing rather than breaking
+    an install. Worth getting right, not worth blocking a release over.
+
 .PARAMETER NoCommit
     Skip the auto-commit step (assume the working tree is already committed).
+
+.PARAMETER NomnomOnly
+    Skip build/commit/tag/release and only (re)submit the NOMNOM PR. The recovery path for when the
+    release published but the PR did not - e.g. the 'workflow' scope was missing. Requires
+    -GameVersion and an already-built DLL in bin/Release.
 
 .PARAMETER Deploy
     Also copy the built DLL into the local game's BepInEx plugins folder (dev convenience).
@@ -41,10 +50,16 @@ param(
     [ValidatePattern('^\d+\.\d+')]
     [string]$GameVersion,
     [switch]$NoCommit,
+    [switch]$NomnomOnly,
     [switch]$Deploy
 )
 
 $ErrorActionPreference = 'Stop'
+# 'Stop' does NOT cover native commands (git, gh, dotnet) - a rejected `git push` used to print its
+# error and let the script sail on into tagging and publishing. This makes a non-zero exit code from
+# any native command terminating. PS 7.3+; a harmless no-op on Windows PowerShell 5.1, which is why
+# the pushes below still carry an explicit check.
+$PSNativeCommandUseErrorActionPreference = $true
 Set-Location -LiteralPath $PSScriptRoot
 
 $csproj      = 'InfiniteAmmoBepInEx.csproj'
@@ -61,19 +76,38 @@ if (-not $verMatch) { throw "Could not find PluginVersion in $source" }
 $version = $verMatch.Matches[0].Groups[1].Value
 $tag = "v$version"
 if (-not $Notes) { $Notes = $tag }
-Step "Releasing $tag"
+if ($NomnomOnly -and -not $GameVersion) { throw "-NomnomOnly needs -GameVersion - the PR exists to state one." }
+Step $(if ($NomnomOnly) { "Resubmitting $tag to NOMNOM only" } else { "Releasing $tag" })
+
+# Precondition, checked here rather than at step 7 so we do not publish a release and only then
+# discover the PR cannot be raised - which is exactly what happened on v1.3.0. Syncing the NOMNOM
+# fork writes .github/workflows, which GitHub refuses for an OAuth token lacking the `workflow`
+# scope, and it surfaces as a bare 404 on ref creation rather than anything legible.
+if ($GameVersion) {
+    $ErrorActionPreference = 'Continue'
+    $scopes = "$(gh api -i user 2>$null | Select-String -Pattern '^X-OAuth-Scopes:')" -replace '(?i)^X-OAuth-Scopes:\s*', ''
+    $ErrorActionPreference = 'Stop'
+    if ($scopes -and $scopes -notmatch '\bworkflow\b') {
+        throw "gh token scopes are [$($scopes.Trim())] but 'workflow' is required to sync the NOMNOM fork.`nRun:  gh auth refresh -s workflow`nThen re-run this command."
+    }
+}
 
 # --- 2. Build ----------------------------------------------------------------------------------
-Step "Building Release"
-dotnet build $csproj -c Release
-if ($LASTEXITCODE -ne 0) { throw "Build failed" }
-if (-not (Test-Path $dll)) { throw "Build did not produce $dll" }
+if ($NomnomOnly) {
+    if (-not (Test-Path $dll)) { throw "-NomnomOnly hashes the already-built $dll, which is missing. Build first." }
+    Write-Host "Skipping build, commit, tag and release (-NomnomOnly)."
+} else {
+    Step "Building Release"
+    dotnet build $csproj -c Release
+    if ($LASTEXITCODE -ne 0) { throw "Build failed" }
+    if (-not (Test-Path $dll)) { throw "Build did not produce $dll" }
+}
 
 $hash = (Get-FileHash -Path $dll -Algorithm SHA256).Hash.ToLower()
 Write-Host "SHA-256: $hash"
 
 # --- 3. Commit pending changes -----------------------------------------------------------------
-if (-not $NoCommit) {
+if (-not $NoCommit -and -not $NomnomOnly) {
     $dirty = git status --porcelain
     if ($dirty) {
         Step "Committing pending changes"
@@ -85,11 +119,19 @@ if (-not $NoCommit) {
 }
 
 # --- 4. Tag + push -----------------------------------------------------------------------------
+if (-not $NomnomOnly) {
 if (git tag -l $tag) { throw "Tag $tag already exists. Bump PluginVersion or delete the tag." }
 Step "Tagging and pushing"
 git tag $tag
+# Explicit checks: publishing a release whose commit never reached the remote is the one failure
+# here that is a pain to unwind, so do not rely on the preference variable alone.
 git push origin HEAD
+if ($LASTEXITCODE -ne 0) {
+    git tag -d $tag | Out-Null
+    throw "git push origin HEAD failed - the remote has commits you do not. Run 'git pull' (merge, not rebase - a published tag must stay on main), then re-run. Local tag $tag has been removed."
+}
 git push origin $tag
+if ($LASTEXITCODE -ne 0) { throw "Pushed the branch but not the tag $tag - re-run 'git push origin $tag'." }
 
 # --- 5. GitHub Release -------------------------------------------------------------------------
 Step "Publishing GitHub Release"
@@ -100,6 +142,7 @@ if ($exists) {
 } else {
     gh release create $tag $dll --repo $repoSlug --title $tag --notes $Notes
 }
+}   # end -not $NomnomOnly
 
 # --- 6. Refresh NOMNOM manifest ----------------------------------------------------------------
 # Targeted string edits rather than ConvertFrom/ConvertTo-Json: PS 5.1 can collapse single-element
@@ -132,19 +175,23 @@ if ($GameVersion) {
     $manifestPath = 'modManifests/NuclearOption-InfiniteAmmo.json'
     $branch       = "infinite-ammo-$tag"
 
+    # Every gh call in this block is checked explicitly, because a 404 here usually means something
+    # specific and fixable and the raw gh message does not say what. Let them return non-zero rather
+    # than throw, so those checks are reached.
+    $ErrorActionPreference = 'Continue'
+
     $me = gh api user --jq .login
     if ($LASTEXITCODE -ne 0 -or -not $me) { throw "gh is not authenticated - run 'gh auth login'" }
 
     # Fork + sync are both idempotent; sync matters because a fork left over from a previous release
-    # will not contain the upstream commit we want to branch from.
-    $ErrorActionPreference = 'Continue'   # gh writes progress to stderr; don't let that abort us
+    # does not contain the upstream commit we want to branch from.
     gh repo fork $nomnomRepo --clone=false 2>&1 | Out-Null
-    gh repo sync "$me/NOMNOM" --source $nomnomRepo --force 2>&1 | Out-Null
-    $ErrorActionPreference = 'Stop'
+    $syncOut = gh repo sync "$me/NOMNOM" --source $nomnomRepo --force 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "Failed to sync $me/NOMNOM from ${nomnomRepo}: $syncOut" }
 
     $fileJson = gh api "repos/$me/NOMNOM/contents/$manifestPath" 2>$null
     if ($LASTEXITCODE -ne 0) {
-        throw "$manifestPath is not in $nomnomRepo yet. Submit $manifest as a first-time listing, then use -GameVersion on later releases."
+        throw "$manifestPath is not in $nomnomRepo. If this mod has never been listed, submit $manifest as a first-time PR; otherwise your fork is out of date and the sync above did not take."
     }
     $file = $fileJson | ConvertFrom-Json
     $live = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($file.content))
@@ -173,10 +220,9 @@ if ($GameVersion) {
         $baseSha = gh api "repos/$me/NOMNOM/commits/main" --jq .sha
         if ($LASTEXITCODE -ne 0) { throw "Could not resolve main on $me/NOMNOM" }
 
-        $ErrorActionPreference = 'Continue'
         gh api -X DELETE "repos/$me/NOMNOM/git/refs/heads/$branch" 2>&1 | Out-Null   # re-run safe
         gh api -X POST "repos/$me/NOMNOM/git/refs" -f ref="refs/heads/$branch" -f sha=$baseSha 2>&1 | Out-Null
-        $ErrorActionPreference = 'Stop'
+        if ($LASTEXITCODE -ne 0) { throw "Could not create branch $branch on $me/NOMNOM" }
 
         # utf8 with no BOM, matching what their own Update-ModArtifact.ps1 writes back.
         $bytes = [Text.UTF8Encoding]::new($false).GetBytes($live)
@@ -206,6 +252,7 @@ check itself passes. Same as #210.
             --title "Infinite Ammo $tag" --body $body
         if ($LASTEXITCODE -ne 0) { throw "Release published, but the NOMNOM PR failed - open it by hand from $me`:$branch" }
     }
+    $ErrorActionPreference = 'Stop'
 }
 
 # --- 8. Optional local deploy ------------------------------------------------------------------
