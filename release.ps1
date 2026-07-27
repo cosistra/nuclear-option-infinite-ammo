@@ -5,11 +5,11 @@
 
 .DESCRIPTION
     Single source of truth for the version is PluginVersion in InfiniteAmmoPlugin.cs. The script:
-      1. Builds the Release DLL.
-      2. Commits any pending changes (unless -NoCommit).
-      3. Tags vX.Y.Z and pushes the branch + tag.
-      4. Creates a GitHub Release with the DLL as an asset (gh CLI).
-      5. Computes the SHA-256 and writes version / downloadUrl / hash into the NOMMON manifest.
+      1. Builds the Release DLL and computes its SHA-256.
+      2. Writes version / downloadUrl / hash into the local NOMNOM manifest.
+      3. Commits any pending changes (unless -NoCommit), so the tag contains its own manifest.
+      4. Tags vX.Y.Z and pushes the branch + tag.
+      5. Creates a GitHub Release with the DLL as an asset (gh CLI).
       6. With -GameVersion, opens a PR against NOMNOM with the new artifact entry.
 
     After the first release is listed in NOMNOM, future versions are picked up automatically by
@@ -106,45 +106,10 @@ if ($NomnomOnly) {
 $hash = (Get-FileHash -Path $dll -Algorithm SHA256).Hash.ToLower()
 Write-Host "SHA-256: $hash"
 
-# --- 3. Commit pending changes -----------------------------------------------------------------
-if (-not $NoCommit -and -not $NomnomOnly) {
-    $dirty = git status --porcelain
-    if ($dirty) {
-        Step "Committing pending changes"
-        git add -A
-        git commit -m "$tag - $Notes"
-    } else {
-        Write-Host "Working tree clean - nothing to commit."
-    }
-}
-
-# --- 4. Tag + push -----------------------------------------------------------------------------
-if (-not $NomnomOnly) {
-if (git tag -l $tag) { throw "Tag $tag already exists. Bump PluginVersion or delete the tag." }
-Step "Tagging and pushing"
-git tag $tag
-# Explicit checks: publishing a release whose commit never reached the remote is the one failure
-# here that is a pain to unwind, so do not rely on the preference variable alone.
-git push origin HEAD
-if ($LASTEXITCODE -ne 0) {
-    git tag -d $tag | Out-Null
-    throw "git push origin HEAD failed - the remote has commits you do not. Run 'git pull' (merge, not rebase - a published tag must stay on main), then re-run. Local tag $tag has been removed."
-}
-git push origin $tag
-if ($LASTEXITCODE -ne 0) { throw "Pushed the branch but not the tag $tag - re-run 'git push origin $tag'." }
-
-# --- 5. GitHub Release -------------------------------------------------------------------------
-Step "Publishing GitHub Release"
-$exists = $false
-try { gh release view $tag --repo $repoSlug *> $null; if ($LASTEXITCODE -eq 0) { $exists = $true } } catch {}
-if ($exists) {
-    gh release upload $tag $dll --repo $repoSlug --clobber
-} else {
-    gh release create $tag $dll --repo $repoSlug --title $tag --notes $Notes
-}
-}   # end -not $NomnomOnly
-
-# --- 6. Refresh NOMNOM manifest ----------------------------------------------------------------
+# --- 3. Refresh the local NOMNOM manifest --------------------------------------------------------
+# Ahead of the commit, not after it: everything this needs (version, tag, hash) is known by now, and
+# updating it later left the manifest permanently one release behind its own tag and the tree dirty.
+#
 # Targeted string edits rather than ConvertFrom/ConvertTo-Json: PS 5.1 can collapse single-element
 # arrays on round-trip (breaking the schema). The artifact "version" is the FIRST "version" in the
 # file (it precedes the dependency block), so replace only the first match - a global replace would
@@ -159,6 +124,44 @@ if ($GameVersion) {
     $text = [regex]::Replace($text, '("gameVersion":\s*")[^"]*(")', "`${1}$GameVersion`${2}", 1)
 }
 Set-Content -LiteralPath $manifest -Value $text -Encoding UTF8 -NoNewline
+
+# --- 4. Commit pending changes -----------------------------------------------------------------
+if (-not $NoCommit -and -not $NomnomOnly) {
+    $dirty = git status --porcelain
+    if ($dirty) {
+        Step "Committing pending changes"
+        git add -A
+        git commit -m "$tag - $Notes"
+    } else {
+        Write-Host "Working tree clean - nothing to commit."
+    }
+}
+
+# --- 5. Tag + push -----------------------------------------------------------------------------
+if (-not $NomnomOnly) {
+if (git tag -l $tag) { throw "Tag $tag already exists. Bump PluginVersion or delete the tag." }
+Step "Tagging and pushing"
+git tag $tag
+# Explicit checks: publishing a release whose commit never reached the remote is the one failure
+# here that is a pain to unwind, so do not rely on the preference variable alone.
+git push origin HEAD
+if ($LASTEXITCODE -ne 0) {
+    git tag -d $tag | Out-Null
+    throw "git push origin HEAD failed - the remote has commits you do not. Run 'git pull' (merge, not rebase - a published tag must stay on main), then re-run. Local tag $tag has been removed."
+}
+git push origin $tag
+if ($LASTEXITCODE -ne 0) { throw "Pushed the branch but not the tag $tag - re-run 'git push origin $tag'." }
+
+# --- 6. GitHub Release -------------------------------------------------------------------------
+Step "Publishing GitHub Release"
+$exists = $false
+try { gh release view $tag --repo $repoSlug *> $null; if ($LASTEXITCODE -eq 0) { $exists = $true } } catch {}
+if ($exists) {
+    gh release upload $tag $dll --repo $repoSlug --clobber
+} else {
+    gh release create $tag $dll --repo $repoSlug --title $tag --notes $Notes
+}
+}   # end -not $NomnomOnly
 
 # --- 7. Optional NOMNOM pull request -------------------------------------------------------------
 # NOMNOM's hourly job derives gameVersion from the PREVIOUS artifact and never reads this repo, so a
