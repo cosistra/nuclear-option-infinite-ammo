@@ -3,6 +3,48 @@
 All notable changes to Infinite Ammo. Versions are the `PluginVersion` in `InfiniteAmmoPlugin.cs`
 (the single source of truth); each release is published via `release.ps1`.
 
+## 1.4.0
+
+- **New `InfiniteECM` toggle (default on): the capacitor stays pinned at exactly 100%.** The ECM
+  jammer is a `Countermeasure`, but its `ammo` is a constant 1 and it never overrides
+  `Countermeasure.Rearm`, so the rearm loop was a no-op for it. What actually runs down is the
+  shared electrical capacitor — `RadarJammer.Fire()` draws from it every frame it is held, and
+  `PowerSupply.GetPowerAvailable` curves off as charge falls, fading the jamming. Implemented as a
+  Harmony prefix on `PowerSupply.FixedUpdate` rather than a call from `Update`: the cockpit
+  CAPACITOR gauge only refreshes on `onChargeChanged`, which fires from inside `FixedUpdate` after
+  that step's draw, so topping up anywhere else leaves the readout flickering at 98–99% while
+  jamming. Scoped by reference to the local aircraft, so AI keep their normal power budget.
+  (Harmony ships with BepInEx 5 — no new dependency.)
+- **Dropped cargo can be released more than once.** 1.3.1 restored the pods and their ammo count but
+  they still would not drop again. `WeaponStation.LaunchMount` fires `Weapons[weaponIndex]` then
+  increments, and returns immediately once `weaponIndex >= Weapons.Count`; `WeaponStation.Rearm`
+  only rewinds that cursor inside its `MountedMissile` branch, and cargo takes the other branch. The
+  cursor stayed parked past the end forever. It is private, so it is now rewound by reflection after
+  a cargo rearm, with a load-time warning if the field ever disappears.
+- **Cargo no longer respawns into the path of the pod behind it.** Cargo reappears *on the pylon*,
+  so replenishing a station the moment it emptied could put a pod back in the way of one still
+  queued to drop — release B, B respawns, release A, A strikes B on the way out and damages the
+  aircraft. Cargo now waits until **every** cargo station on the airframe is clear (pods are often
+  one-per-station, so a per-station check was not enough), then waits out the new
+  **`CargoReloadDelay`** (default 1s) so the last one falling away has separated. Cargo also ignores
+  `KeepConsumablesTopped` outright — instant top-up is precisely the collision case. An explicit
+  per-type entry in `WeaponReloadTimers` still overrides the delay.
+
+## 1.3.1
+
+- **No more "Refueled by …" spam on the HUD.** `Aircraft.SetFuelLevel` only prints the action
+  report when the refueler is non-null, so we now pass `null` — the same call the game itself makes
+  when setting fuel at spawn. Tanks still fill; the message is gone entirely.
+- **Fixed the perpetual refuel loop.** If `FuelRefillTarget` sat at or barely above `FuelThreshold`,
+  the tanks refilled to exactly the trigger point and re-triggered on the next frame — refueling
+  every frame forever. The refill target is now floored at `FuelThreshold + 5%`.
+- **Dropped cargo can actually be used again.** 1.3.0 restored cargo visually but it stayed
+  unusable. `MountedCargo.Fire()` sets `ammo = 0`, and `MountedCargo.Rearm` never puts it back — it
+  only re-enables the GameObject and restores mass/drag/RCS. `WeaponStation.AccountAmmo()` sums the
+  raw `ammo` field, so the station still reported `Ammo == 0`, and `WeaponStation.Ready()` requires
+  `Ammo > 0` — the pod reappeared on the pylon and could never be dropped again. `GetAmmoLoaded()`
+  *is* overridden correctly (`fired ? 0 : 1`), so the field is now re-derived from it after rearm.
+
 ## 1.3.0
 
 - **Fixes the mod being completely dead on Nuclear Option v0.34.0.** The patch changed

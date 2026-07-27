@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using BepInEx;
 using BepInEx.Configuration;
+using HarmonyLib;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using NuclearOption.Networking;
@@ -14,7 +15,7 @@ namespace InfiniteAmmoBepInEx
     {
         public const string PluginGuid    = "com.dablackpantha.infiniteammo";
         public const string PluginName    = "Infinite Ammo";
-        public const string PluginVersion = "1.3.0";
+        public const string PluginVersion = "1.4.0";
 
         // Original mod only acted while this scene was active.
         private const string TargetScene = "GameWorld";
@@ -35,13 +36,27 @@ namespace InfiniteAmmoBepInEx
         // Built lazily inside OnGUI (GUI.skin is only valid there).
         private GUIStyle _countdownStyle;
 
+        // WeaponStation.weaponIndex is private and is the cursor LaunchMount walks through a cargo
+        // station's pods. Nothing public rewinds it, so cargo is one-shot without reflection.
+        private static readonly System.Reflection.FieldInfo WeaponIndexField =
+            typeof(WeaponStation).GetField("weaponIndex",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+
+        // The local aircraft's power supply, republished every Update; null when ECM is off or we
+        // are not in a flight. Read by PowerSupplyPatch below.
+        private static PowerSupply _localPower;
+
+        private Harmony _harmony;
+
         private ConfigEntry<bool>  _enableWeapons;
         private ConfigEntry<bool>  _enableCountermeasures;
         private ConfigEntry<bool>  _enableFuel;
+        private ConfigEntry<bool>  _enableEcm;
         private ConfigEntry<float> _fuelThreshold;
         private ConfigEntry<float> _fuelRefillTarget;
         private ConfigEntry<bool>  _keepTopped;
         private ConfigEntry<float> _reloadTimer;
+        private ConfigEntry<float> _cargoDelay;
         private ConfigEntry<bool>  _verbose;
         private ConfigEntry<bool>  _showCountdown;
 
@@ -50,18 +65,35 @@ namespace InfiniteAmmoBepInEx
             _enableWeapons         = Config.Bind("General", "InfiniteWeapons",         true,  "Rearm ALL weapon stations (including linked guns and AI-gunner stations) when they run dry. Singleplayer only.");
             _enableCountermeasures = Config.Bind("General", "InfiniteCountermeasures", true,  "Rearm ALL countermeasure dispensers (flares, chaff, etc.) when they run dry. Singleplayer only.");
             _enableFuel            = Config.Bind("General", "InfiniteFuel",            true,  "Refuel when fuel reaches the threshold.");
+            _enableEcm             = Config.Bind("General", "InfiniteECM",             true,  "Pin the aircraft's electrical capacitor at 100% so the ECM jammer never runs down. Note the capacitor is shared, so this also keeps every other electrical system fully supplied. Singleplayer only.");
             _fuelThreshold         = Config.Bind("General", "FuelThreshold",           0.05f, "Refuel when the ACTUAL fuel ratio (0..1) drops to/below this. Default 0.05 (5%).");
             _fuelRefillTarget      = Config.Bind("General", "FuelRefillTarget",        0.10f, "Top the tanks back up to this ratio (0..1) when refueling. Default 0.10 (10%). Set to 1.0 for full tanks. Keep this above FuelThreshold.");
             _keepTopped            = Config.Bind("General", "KeepConsumablesTopped",   false, "When true, top up ANY station/countermeasure that is below full every frame (counters never appear to drop). When false (default), only refill when fully empty. Singleplayer only.");
             _reloadTimer           = Config.Bind("General", "ReloadTimer",             0f,    "Global seconds to wait after ANY station/dispenser runs dry before rearming it. Applies to every ammo type unless overridden by a per-type entry in the WeaponReloadTimers/CountermeasureReloadTimers sections. 0 = rearm instantly (original behavior). Singleplayer only.");
-            _verbose               = Config.Bind("Debug",   "VerboseLogging",          false, "Log every rearm/refuel action (the original's debug logs were empty stubs).");
+            _cargoDelay            = Config.Bind("General", "CargoReloadDelay",        1f,    "Seconds to wait after the LAST cargo item on the aircraft is released before respawning any of it. Cargo reappears on the pylon, so replenishing too eagerly drops a pod into the path of the one behind it. Cargo always waits for every cargo station to be empty and ignores KeepConsumablesTopped; a per-type entry in WeaponReloadTimers still overrides this. Singleplayer only.");
+            _verbose               = Config.Bind("Debug",   "VerboseLogging",          false,"Log every rearm/refuel action (the original's debug logs were empty stubs).");
             _showCountdown         = Config.Bind("Debug",   "ShowReloadCountdown",     false, "Draw an on-screen overlay (top-left) listing each pending reload and the seconds remaining until it fires. Singleplayer only.");
+
+            _harmony = new Harmony(PluginGuid);
+            _harmony.PatchAll(typeof(PowerSupplyPatch));
+
+            // The one thing here that can break silently on a game update: if WeaponStation renames
+            // or removes weaponIndex, the lookup returns null, cargo goes back to being single-use
+            // and nothing else misbehaves. Say so once at load rather than leaving it to be
+            // rediscovered in the air. (PatchAll above throws loudly on its own if PowerSupply moves.)
+            if (WeaponIndexField == null)
+                Logger.LogWarning("WeaponStation.weaponIndex not found — dropped cargo will rearm but stay single-use. The game's WeaponStation layout likely changed; this mod needs an update.");
 
             SceneManager.sceneLoaded += OnSceneLoaded;
             Logger.LogInfo($"{PluginName} v{PluginVersion} loaded — SINGLEPLAYER ONLY. Rearm/refuel writes are server-authoritative and are ignored on multiplayer servers.");
         }
 
-        private void OnDestroy() => SceneManager.sceneLoaded -= OnSceneLoaded;
+        private void OnDestroy()
+        {
+            SceneManager.sceneLoaded -= OnSceneLoaded;
+            _localPower = null;
+            _harmony?.UnpatchSelf();
+        }
 
         // Mirrors the original OnSceneWasLoaded(buildIndex, sceneName) gate.
         private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
@@ -84,6 +116,9 @@ namespace InfiniteAmmoBepInEx
 
         private void Update()
         {
+            // Cleared first so the ECM patch goes dormant the moment we leave a flight, rather than
+            // holding a stale supply from the previous aircraft.
+            _localPower = null;
             if (!GameManager.GetLocalAircraft(out Aircraft aircraft) || aircraft == null) return;
 
             // The instigator is only ever used for attribution ("Chaff rearmed by {unitName}").
@@ -96,6 +131,17 @@ namespace InfiniteAmmoBepInEx
             // --- Weapons: loop ALL stations (covers linked guns and AI-gunner stations) ---
             if (_enableWeapons.Value)
             {
+                // Cargo respawns ON the pylon, so replenishing a station the moment IT empties can
+                // put a pod back into the path of one still queued behind it: drop B, B respawns,
+                // drop A, A strikes B on the way out. Pods are also commonly one-per-station, so a
+                // per-station empty check is not enough — hold off until every cargo station on the
+                // airframe is clear, then wait out CargoReloadDelay so the last one falling away has
+                // separated. GetAmmoLoaded() reads the live per-weapon state (fired ? 0 : 1) rather
+                // than the cached Ammo field, so this needs no AccountAmmo pre-pass.
+                bool cargoAloft = false;
+                foreach (var s in aircraft.weaponStations)
+                    if (s != null && s.Cargo && s.GetAmmoLoaded() > 0) { cargoAloft = true; break; }
+
                 foreach (var ws in aircraft.weaponStations)
                 {
                     // Cargo stations are NOT skipped: a dropped ammo box / pod is a MountedCargo
@@ -118,7 +164,11 @@ namespace InfiniteAmmoBepInEx
                     ws.AccountAmmo();
                     if (ws.FullAmmo <= 0) continue;
 
-                    bool needs = _keepTopped.Value ? ws.Ammo < ws.FullAmmo : ws.Ammo <= 0;
+                    // Cargo deliberately ignores KeepConsumablesTopped — topping it up mid-salvo is
+                    // exactly the collision above.
+                    bool needs = ws.Cargo
+                        ? !cargoAloft
+                        : (_keepTopped.Value ? ws.Ammo < ws.FullAmmo : ws.Ammo <= 0);
                     if (!needs)
                     {
                         // Refilled (by us or otherwise) — cancel any pending reload.
@@ -127,9 +177,20 @@ namespace InfiniteAmmoBepInEx
                     }
 
                     string weaponName = WeaponName(ws);
-                    // KeepConsumablesTopped means "instant top-up": it overrides the reload delay so
-                    // ammo never visibly sits below full waiting on a timer.
-                    float timer = _keepTopped.Value ? 0f : ResolveTimer(_weaponTimers, WeaponTimerSection, weaponName);
+                    float timer;
+                    if (ws.Cargo)
+                    {
+                        // Cargo never rearms instantly and does not follow the global ReloadTimer —
+                        // it needs separation time. An explicit per-type entry still wins.
+                        float perType = GetTimer(_weaponTimers, WeaponTimerSection, weaponName);
+                        timer = perType < 0f ? _cargoDelay.Value : perType;
+                    }
+                    else
+                    {
+                        // KeepConsumablesTopped means "instant top-up": it overrides the reload delay
+                        // so ammo never visibly sits below full waiting on a timer.
+                        timer = _keepTopped.Value ? 0f : ResolveTimer(_weaponTimers, WeaponTimerSection, weaponName);
+                    }
                     if (!ReadyToRearm(_weaponDeadlines, ws, timer))
                         continue;
 
@@ -144,6 +205,31 @@ namespace InfiniteAmmoBepInEx
                     // one barrel; it self-corrects over frames. Rearm each Weapon individually if
                     // that ever actually matters.
                     ws.Rearm(ws.FullAmmo - before);
+
+                    // Cargo needs two things the game's own Rearm never does. MountedCargo.Rearm
+                    // only re-enables the GameObject, clears `fired` and restores the hardpoint's
+                    // mass/drag/RCS — which is why the pods come back but stay unusable:
+                    //
+                    //  1. MountedCargo.Fire() sets `ammo = 0` and Rearm never puts it back.
+                    //     AccountAmmo() sums the raw `ammo` FIELD, so the station still reports
+                    //     Ammo == 0 and WeaponStation.Ready() (which requires Ammo > 0) refuses it.
+                    //     GetAmmoLoaded() IS overridden correctly (fired ? 0 : 1) — re-derive from it.
+                    //  2. WeaponStation.LaunchMount fires Weapons[weaponIndex] then increments, and
+                    //     bails outright once weaponIndex >= Weapons.Count. WeaponStation.Rearm only
+                    //     rewinds that cursor inside its MountedMissile branch — cargo takes the
+                    //     other branch, so the cursor stays parked past the end and no further drop
+                    //     ever reaches a weapon. This is the one that made cargo single-use.
+                    bool restoredCargo = false;
+                    foreach (var w in ws.Weapons)
+                        if (w is MountedCargo) { w.ammo = w.GetAmmoLoaded(); restoredCargo = true; }
+                    if (restoredCargo)
+                    {
+                        // weaponIndex is private; Rearm restored every pod, so 0 is always correct here.
+                        WeaponIndexField?.SetValue(ws, 0);
+                        ws.AssessAmmo();   // re-points WeaponInfo at Weapons[0], which LaunchMount advanced
+                        ws.AccountAmmo();
+                    }
+
                     Verbose($"Rearmed {aircraft.definition.name}'s {weaponName} ({before}/{ws.FullAmmo} -> {ws.Ammo})");
                 }
             }
@@ -197,11 +283,35 @@ namespace InfiniteAmmoBepInEx
                 float currentFuel = aircraft.GetFuelLevel();
                 if (currentFuel <= _fuelThreshold.Value)
                 {
-                    aircraft.fuelLevel = _fuelRefillTarget.Value;
-                    aircraft.Refuel(instigator);
-                    Verbose($"Refueled {aircraft.definition.name} from {currentFuel:P0} up to {_fuelRefillTarget.Value:P0}");
+                    // Always leave headroom above the trigger. If FuelRefillTarget is configured at
+                    // or barely above FuelThreshold, the tanks refill to exactly the trigger point
+                    // and re-trigger on the very next frame — a permanent refuel loop.
+                    // ponytail: fixed 5% floor rather than a config knob; it only ever engages on a
+                    // setting that was already broken.
+                    float target = Mathf.Max(_fuelRefillTarget.Value, _fuelThreshold.Value + 0.05f);
+                    aircraft.fuelLevel = target;
+                    // NOT `instigator`. Aircraft.SetFuelLevel prints "Refueled by <name>" to the HUD
+                    // for 5s whenever the refueler is non-null, so every top-up spammed the action
+                    // report. Passing null takes the same code path (the game itself calls
+                    // SetFuelLevel(null) on spawn) minus the message.
+                    aircraft.Refuel(null);
+                    Verbose($"Refueled {aircraft.definition.name} from {currentFuel:P0} up to {target:P0}");
                 }
             }
+
+            // --- ECM ---
+            // RadarJammer is a Countermeasure, but its ammo is a constant 1 and Countermeasure.Rearm
+            // is an empty base method it never overrides — so the loop above does nothing for it.
+            // What actually depletes is the shared electrical capacitor: RadarJammer.Fire() calls
+            // powerSupply.DrawPower(powerUsage) every frame it's held, and PowerSupply.GetPowerAvailable
+            // curves off as charge falls, so jamming intensity fades.
+            //
+            // Only publish WHICH supply to top up here; PowerSupplyPatch does the topping. Refilling
+            // from Update leaves the cockpit gauge showing 98-99% while jamming: ChargeIndicator is
+            // event-driven off onChargeChanged, which PowerSupply fires from inside FixedUpdate
+            // AFTER that step's draw. The patch runs before the body so the event carries a full
+            // capacitor. Scoped by reference so AI aircraft keep their normal power budget.
+            _localPower = _enableEcm.Value ? aircraft.GetPowerSupply() : null;
         }
 
         // Resolves the effective reload delay for an ammo type: the per-type override if set (>= 0),
@@ -319,6 +429,24 @@ namespace InfiniteAmmoBepInEx
         private void Verbose(string msg)
         {
             if (_verbose.Value) Logger.LogInfo(msg);
+        }
+
+        // Tops the local aircraft's capacitor up immediately BEFORE PowerSupply.FixedUpdate runs.
+        // That ordering is the whole point: FixedUpdate adds the alternator's charge, clamps to
+        // maxCharge, then fires onChargeChanged — the only thing that refreshes the cockpit
+        // CAPACITOR gauge. Topping up anywhere else (Update/LateUpdate) still leaves the readout
+        // showing the value measured after that step's DrawPower, so it sits at 98-99% while
+        // jamming instead of exactly 100%.
+        // Runs on every PowerSupply in the scene, so the reference check is what keeps AI aircraft
+        // on their normal power budget; it is a null field until Update publishes a live one.
+        [HarmonyPatch(typeof(PowerSupply), "FixedUpdate")]
+        private static class PowerSupplyPatch
+        {
+            private static void Prefix(PowerSupply __instance)
+            {
+                if (_localPower != null && ReferenceEquals(__instance, _localPower))
+                    __instance.SetFullyCharged();
+            }
         }
     }
 }
