@@ -111,17 +111,20 @@ Write-Host "SHA-256: $hash"
 # updating it later left the manifest permanently one release behind its own tag and the tree dirty.
 #
 # Targeted string edits rather than ConvertFrom/ConvertTo-Json: PS 5.1 can collapse single-element
-# arrays on round-trip (breaking the schema). The artifact "version" is the FIRST "version" in the
-# file (it precedes the dependency block), so replace only the first match - a global replace would
-# also clobber the dependency's version.
+# arrays on round-trip (breaking the schema).
+#
+# The single-match replaces use the INSTANCE .Replace, which takes a count. Static [regex]::Replace
+# has no count overload - a trailing 1 binds to RegexOptions.IgnoreCase and quietly replaces ALL
+# matches. Harmless while this manifest holds one artifact and no dependencies; it would clobber a
+# dependency's version the moment either changes. (MouseAim's manifest hit exactly that up to v0.50.)
 Step "Updating NOMNOM manifest ($manifest)"
 $downloadUrl = "https://github.com/$repoSlug/releases/download/$tag/NuclearOption-InfiniteAmmo.dll"
 $text = Get-Content -Raw -LiteralPath $manifest
-$text = [regex]::Replace($text, '("version":\s*")[^"]*(")', "`${1}$version`${2}", 1)
+$text = ([regex]'("version":\s*")[^"]*(")').Replace($text, "`${1}$version`${2}", 1)
 $text = [regex]::Replace($text, '("downloadUrl":\s*")[^"]*(")', "`${1}$downloadUrl`${2}")
 $text = [regex]::Replace($text, '("hash":\s*")[^"]*(")', "`${1}sha256:$hash`${2}")
 if ($GameVersion) {
-    $text = [regex]::Replace($text, '("gameVersion":\s*")[^"]*(")', "`${1}$GameVersion`${2}", 1)
+    $text = ([regex]'("gameVersion":\s*")[^"]*(")').Replace($text, "`${1}$GameVersion`${2}", 1)
 }
 Set-Content -LiteralPath $manifest -Value $text -Encoding UTF8 -NoNewline
 
