@@ -10,13 +10,21 @@
       3. Tags vX.Y.Z and pushes the branch + tag.
       4. Creates a GitHub Release with the DLL as an asset (gh CLI).
       5. Computes the SHA-256 and writes version / downloadUrl / hash into the NOMMON manifest.
+      6. With -GameVersion, opens a PR against NOMNOM with the new artifact entry.
 
     After the first release is listed in NOMNOM, future versions are picked up automatically by
     NOMNOM's hourly auto-update job - you still run this script to build + publish the release,
-    but you do NOT need to touch NOMNOM again.
+    but you do NOT need to touch NOMNOM again UNLESS the supported game version changed. Their
+    job copies gameVersion from the previous artifact and never reads this repo's manifest, so a
+    release that targets a new game version has to be submitted explicitly: that is -GameVersion.
 
 .PARAMETER Notes
     Release notes / commit summary. Defaults to the tag name.
+
+.PARAMETER GameVersion
+    Nuclear Option version this release supports, e.g. "0.34". Supplying it means "this release
+    makes a new compatibility claim", so the script also PRs the NOMNOM manifest. Omit when the
+    game version is unchanged and let NOMNOM's auto-update job do the work.
 
 .PARAMETER NoCommit
     Skip the auto-commit step (assume the working tree is already committed).
@@ -30,6 +38,8 @@
 [CmdletBinding()]
 param(
     [string]$Notes,
+    [ValidatePattern('^\d+\.\d+')]
+    [string]$GameVersion,
     [switch]$NoCommit,
     [switch]$Deploy
 )
@@ -102,9 +112,103 @@ $text = Get-Content -Raw -LiteralPath $manifest
 $text = [regex]::Replace($text, '("version":\s*")[^"]*(")', "`${1}$version`${2}", 1)
 $text = [regex]::Replace($text, '("downloadUrl":\s*")[^"]*(")', "`${1}$downloadUrl`${2}")
 $text = [regex]::Replace($text, '("hash":\s*")[^"]*(")', "`${1}sha256:$hash`${2}")
+if ($GameVersion) {
+    $text = [regex]::Replace($text, '("gameVersion":\s*")[^"]*(")', "`${1}$GameVersion`${2}", 1)
+}
 Set-Content -LiteralPath $manifest -Value $text -Encoding UTF8 -NoNewline
 
-# --- 7. Optional local deploy ------------------------------------------------------------------
+# --- 7. Optional NOMNOM pull request -------------------------------------------------------------
+# NOMNOM's hourly job derives gameVersion from the PREVIOUS artifact and never reads this repo, so a
+# release targeting a new game version must be submitted by hand. Submitting the whole entry also
+# makes their job a no-op for it: Update-ModArtifact.ps1 only appends when the release version is
+# GREATER than artifacts[0].version, and ours is already sitting on top.
+#
+# Done through the GitHub API rather than a clone: no temp checkout, and no "shallow update not
+# allowed" surprises when pushing a --depth 1 clone to the fork.
+if ($GameVersion) {
+    Step "Submitting NOMNOM manifest PR (game $GameVersion)"
+
+    $nomnomRepo   = 'KopterBuzz/NOMNOM'
+    $manifestPath = 'modManifests/NuclearOption-InfiniteAmmo.json'
+    $branch       = "infinite-ammo-$tag"
+
+    $me = gh api user --jq .login
+    if ($LASTEXITCODE -ne 0 -or -not $me) { throw "gh is not authenticated - run 'gh auth login'" }
+
+    # Fork + sync are both idempotent; sync matters because a fork left over from a previous release
+    # will not contain the upstream commit we want to branch from.
+    $ErrorActionPreference = 'Continue'   # gh writes progress to stderr; don't let that abort us
+    gh repo fork $nomnomRepo --clone=false 2>&1 | Out-Null
+    gh repo sync "$me/NOMNOM" --source $nomnomRepo --force 2>&1 | Out-Null
+    $ErrorActionPreference = 'Stop'
+
+    $fileJson = gh api "repos/$me/NOMNOM/contents/$manifestPath" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        throw "$manifestPath is not in $nomnomRepo yet. Submit $manifest as a first-time listing, then use -GameVersion on later releases."
+    }
+    $file = $fileJson | ConvertFrom-Json
+    $live = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($file.content))
+
+    if ($live -match [regex]::Escape("`"version`": `"$version`"")) {
+        Write-Host "$tag is already in the NOMNOM manifest - nothing to submit."
+    } else {
+        # Targeted insertion rather than ConvertFrom/ConvertTo-Json, for the same reason as step 6:
+        # PS 5.1 collapses the single-element "urls" array on round-trip and fails their validation.
+        $entry = @"
+    {
+      "fileName": "NuclearOption-InfiniteAmmo.dll",
+      "version": "$version",
+      "category": "release",
+      "type": "plugin",
+      "gameVersion": "$GameVersion",
+      "downloadUrl": "$downloadUrl",
+      "hash": "sha256:$hash"
+    },
+"@
+        $anchor = '"artifacts": ['
+        $at = $live.IndexOf($anchor)
+        if ($at -lt 0) { throw "No artifacts array found in $manifestPath - schema changed, submit by hand." }
+        $live = $live.Insert($at + $anchor.Length, "`n$entry")
+
+        $baseSha = gh api "repos/$me/NOMNOM/commits/main" --jq .sha
+        if ($LASTEXITCODE -ne 0) { throw "Could not resolve main on $me/NOMNOM" }
+
+        $ErrorActionPreference = 'Continue'
+        gh api -X DELETE "repos/$me/NOMNOM/git/refs/heads/$branch" 2>&1 | Out-Null   # re-run safe
+        gh api -X POST "repos/$me/NOMNOM/git/refs" -f ref="refs/heads/$branch" -f sha=$baseSha 2>&1 | Out-Null
+        $ErrorActionPreference = 'Stop'
+
+        # utf8 with no BOM, matching what their own Update-ModArtifact.ps1 writes back.
+        $bytes = [Text.UTF8Encoding]::new($false).GetBytes($live)
+        gh api -X PUT "repos/$me/NOMNOM/contents/$manifestPath" `
+            -f message="Infinite Ammo $tag (game $GameVersion)" `
+            -f content=$([Convert]::ToBase64String($bytes)) `
+            -f branch=$branch `
+            -f sha=$($file.sha) | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Failed to write $manifestPath to your fork" }
+
+        # The red check on update PRs is a known false positive on their side: Validate-JsonContent.ps1
+        # runs Validate-IdAlreadyExists, which is a NEW-submission check, against every changed file -
+        # so any manifest already in manifest/manifest.json exits 1 with "is NOT UNIQUE". Same thing
+        # happened to their PR #210, which was merged anyway. Calling it out saves a review round-trip.
+        $body = @"
+Adds Infinite Ammo $tag, built and tested against Nuclear Option $GameVersion.
+
+$Notes
+
+Older artifacts are left at their original gameVersion on purpose - they do not work on $GameVersion.
+
+Note: ``run-script-windows`` will report ``Id NuclearOption-InfiniteAmmo is NOT UNIQUE`` and go red.
+That is ``Validate-IdAlreadyExists`` (a new-submission check) firing on a manifest update; the schema
+check itself passes. Same as #210.
+"@
+        gh pr create --repo $nomnomRepo --base main --head "${me}:${branch}" `
+            --title "Infinite Ammo $tag" --body $body
+        if ($LASTEXITCODE -ne 0) { throw "Release published, but the NOMNOM PR failed - open it by hand from $me`:$branch" }
+    }
+}
+
+# --- 8. Optional local deploy ------------------------------------------------------------------
 if ($Deploy) {
     $gamePath = (Select-String -Path $csproj -Pattern '<GamePath>(.*?)</GamePath>').Matches[0].Groups[1].Value
     $dest = Join-Path $gamePath 'BepInEx/plugins/InfiniteAmmo'
@@ -118,5 +222,10 @@ Write-Host "  Release : https://github.com/$repoSlug/releases/tag/$tag"
 Write-Host "  Hash    : sha256:$hash"
 Write-Host "  Manifest: $manifest (updated)"
 Write-Host ""
-Write-Host "If this is the FIRST release, submit $manifest to NOMNOM as modManifests/NuclearOption-InfiniteAmmo.json" -ForegroundColor Yellow
-Write-Host "Otherwise NOMNOM's hourly job will pick up this release automatically." -ForegroundColor Yellow
+if ($GameVersion) {
+    Write-Host "NOMNOM  : PR opened for game $GameVersion (their auto-update will skip $tag - it is already top of the list)." -ForegroundColor Yellow
+    Write-Host "          Expect a red 'NOT UNIQUE' check - known false positive on update PRs, see the PR body." -ForegroundColor Yellow
+} else {
+    Write-Host "NOMNOM  : no PR - re-run with -GameVersion X.Y if this release supports a NEW game version," -ForegroundColor Yellow
+    Write-Host "          otherwise their hourly job picks it up and inherits the previous gameVersion." -ForegroundColor Yellow
+}

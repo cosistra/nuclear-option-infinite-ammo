@@ -14,11 +14,10 @@ namespace InfiniteAmmoBepInEx
     {
         public const string PluginGuid    = "com.dablackpantha.infiniteammo";
         public const string PluginName    = "Infinite Ammo";
-        public const string PluginVersion = "1.2.0";
+        public const string PluginVersion = "1.3.0";
 
         // Original mod only acted while this scene was active.
         private const string TargetScene = "GameWorld";
-        private bool _sceneLoaded;
 
         // Per-ammo-type reload timers (seconds to wait after a station runs dry before rearming).
         // Bound lazily the first time each ammo type is seen, so the .cfg lists exactly the weapons
@@ -67,10 +66,16 @@ namespace InfiniteAmmoBepInEx
         // Mirrors the original OnSceneWasLoaded(buildIndex, sceneName) gate.
         private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
         {
-            _sceneLoaded = scene.name == TargetScene;
             // Only reset on a fresh GameWorld load — an additive/unrelated scene load must NOT wipe
             // the in-progress reload countdowns of the flight that's already running.
-            if (_sceneLoaded)
+            //
+            // This deliberately does NOT latch a "scene is loaded" flag that Update() gates on.
+            // v0.34.0's MapLoader returns AlreadyLoaded and fires NO sceneLoaded event when you
+            // switch missions/maps inside the world, so any such flag goes stale and silently
+            // kills the whole mod with zero log output. GetLocalAircraft() below is the real
+            // gate — it already returns false in menus. Worst case here is stale deadlines
+            // (fail-soft) rather than a dead plugin (fail-dead).
+            if (scene.name == TargetScene)
             {
                 _weaponDeadlines.Clear();
                 _cmDeadlines.Clear();
@@ -79,20 +84,29 @@ namespace InfiniteAmmoBepInEx
 
         private void Update()
         {
-            if (!_sceneLoaded) return;
-
             if (!GameManager.GetLocalAircraft(out Aircraft aircraft) || aircraft == null) return;
 
-            // Original constructed this lazily inside the weapon branch, which left it null when
-            // ammo wasn't depleted. Hoisting it here keeps Rearm/Refuel from ever receiving null.
-            var instigator = new Unit { unitName = PluginName };
+            // The instigator is only ever used for attribution ("Chaff rearmed by {unitName}").
+            // Unit is a NetworkBehaviour, so `new Unit { ... }` built a component with no
+            // GameObject — Unity logs a "created using the 'new' keyword" warning every frame and
+            // hands the game an object its own null checks treat AS null. Aircraft derives from
+            // Unit, so the player's own aircraft is a real, live instigator for free.
+            Unit instigator = aircraft;
 
             // --- Weapons: loop ALL stations (covers linked guns and AI-gunner stations) ---
             if (_enableWeapons.Value)
             {
                 foreach (var ws in aircraft.weaponStations)
                 {
-                    if (ws == null || ws.Cargo) continue;
+                    // Cargo stations are NOT skipped: a dropped ammo box / pod is a MountedCargo
+                    // (a Weapon), and its Rearm override re-enables the jettisoned GameObject and
+                    // restores the hardpoint's mass/drag/RCS. Skipping them was why droppables
+                    // never came back. It ignores the ammo count and only acts `if (fired)`, so
+                    // whatever deficit we pass through is harmless.
+                    // Note: jettisoned drop TANKS are not stations at all (FuelTank MonoBehaviours
+                    // in aircraft.fuelTanks) — once released they are gone, and the fuel path just
+                    // refills whichever tanks remain on the airframe.
+                    if (ws == null) continue;
 
                     // WeaponStation.Ammo/FullAmmo are CACHED ints. The game only recomputes them
                     // (via AccountAmmo) for a station that is actively firing or selected — and on
@@ -120,7 +134,16 @@ namespace InfiniteAmmoBepInEx
                         continue;
 
                     int before = ws.Ammo;
-                    ws.Rearm();
+                    // Game v0.34.0 changed Rearm() -> Rearm(int ammoToRearm). The arg is a QUANTITY
+                    // TO ADD, not a target, and the belt-gun path does `ammo + ammoToRearm` with no
+                    // clamp to capacity — so pass the deficit. Passing FullAmmo overfills any station
+                    // that isn't already empty.
+                    // ponytail: Rearm splits the amount evenly across Weapons.Count, which is exact
+                    // only when the whole station is dry (the default Ammo <= 0 path). With
+                    // KeepConsumablesTopped, an unevenly-drained multi-gun station can overshoot on
+                    // one barrel; it self-corrects over frames. Rearm each Weapon individually if
+                    // that ever actually matters.
+                    ws.Rearm(ws.FullAmmo - before);
                     Verbose($"Rearmed {aircraft.definition.name}'s {weaponName} ({before}/{ws.FullAmmo} -> {ws.Ammo})");
                 }
             }
@@ -270,7 +293,7 @@ namespace InfiniteAmmoBepInEx
         // seconds remaining. Only entries with an armed deadline appear (i.e. timer > 0 and currently dry).
         private void OnGUI()
         {
-            if (!_showCountdown.Value || !_sceneLoaded) return;
+            if (!_showCountdown.Value) return;
             if (_weaponDeadlines.Count == 0 && _cmDeadlines.Count == 0) return;
             // GUI.Label with an explicit Rect only paints on Repaint; skipping the other event passes
             // avoids rebuilding the string several times per frame (Layout + every input event).

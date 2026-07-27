@@ -1,4 +1,4 @@
-{
+﻿{
   "id": "NuclearOption-InfiniteAmmo",
   "displayName": "Infinite Ammo",
   "description": "Rearms ALL weapon stations (including linked guns and AI-gunner stations) and ALL countermeasure dispensers when empty, and refuels at low fuel. SINGLEPLAYER ONLY - rearm/refuel writes are server-authoritative and ignored on real multiplayer servers.",
@@ -23,12 +23,12 @@
   "artifacts": [
     {
       "fileName": "NuclearOption-InfiniteAmmo.dll",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "category": "release",
       "type": "plugin",
-      "gameVersion": "0.33",
-      "downloadUrl": "https://github.com/cosistra/nuclear-option-infinite-ammo/releases/download/v1.1.0/NuclearOption-InfiniteAmmo.dll",
-      "hash": "sha256:2408fe71dbf38ec325cc22feec1a75b59849bd29933a4e6131df62273f4a950e"
+      "gameVersion": "0.34",
+      "downloadUrl": "https://github.com/cosistra/nuclear-option-infinite-ammo/releases/download/v1.2.0/NuclearOption-InfiniteAmmo.dll",
+      "hash": "sha256:179cc277811e478cac562b241d3d384460ac8203c41644548c1b07ba0085df15"
     }
   ]
 }
