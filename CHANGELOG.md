@@ -3,6 +3,24 @@
 All notable changes to Infinite Ammo. Versions are the `PluginVersion` in `InfiniteAmmoPlugin.cs`
 (the single source of truth); each release is published via `release.ps1`.
 
+## Unreleased
+
+- **Fixes the mod being completely dead on Nuclear Option v0.35.** v0.35 renamed `MountedCargo`
+  to `MountedUnit`, so `Update` referenced a type that no longer exists and threw a
+  `TypeLoadException` every frame, disabling every feature
+  ([#2](https://github.com/cosistra/nuclear-option-infinite-ammo/issues/2)). Pod stations are now
+  detected by their `MountedUnit` weapons rather than `WeaponStation.Cargo`, which v0.35 uses
+  for internal cargo bays. `MountedUnit.Rearm` now restores the pod's `ammo` itself, so the
+  manual fix-up is gone; the `weaponIndex` rewind is still needed.
+- **Internal cargo bays refill.** v0.35's new `UnitCargo` bays (vehicles and containers deployed
+  off a ramp or airdropped) inherit the empty `Weapon.Rearm`, so they never came back. Once a bay is
+  empty and `CargoReloadDelay` has passed, it is rebuilt from its own loadout list, which the
+  game keeps after deploying, and can drop again indefinitely.
+- **ECM capacitor reads exactly 100% again.** v0.35 added `extraCapacitance`, and the gauge reads
+  `charge / (maxCharge + extraCapacitance)`, but `SetFullyCharged` only fills `maxCharge`. The
+  patch now fills to the full capacity, which is the same ceiling the game itself clamps to, so
+  lasers and other electrical systems get no more than a full vanilla capacitor would give.
+
 ## 1.4.0
 
 - **New `InfiniteECM` toggle (default on): the capacitor stays pinned at exactly 100%.** The ECM
