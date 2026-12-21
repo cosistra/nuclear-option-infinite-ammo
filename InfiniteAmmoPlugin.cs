@@ -42,6 +42,19 @@ namespace InfiniteAmmoBepInEx
             typeof(WeaponStation).GetField("weaponIndex",
                 System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
 
+        // UnitCargo.UpdateAmmo is private; it syncs `ammo` and the HUD's shownDefinition.
+        private static readonly System.Reflection.MethodInfo UpdateBayAmmo =
+            AccessTools.Method(typeof(UnitCargo), "UpdateAmmo");
+
+        // v0.35 added extraCapacitance (capacitor upgrades): the gauge reads
+        // charge / (maxCharge + extraCapacitance), but SetFullyCharged only fills maxCharge.
+        private static readonly AccessTools.FieldRef<PowerSupply, float> ChargeRef =
+            AccessTools.FieldRefAccess<PowerSupply, float>("charge");
+        private static readonly AccessTools.FieldRef<PowerSupply, float> MaxChargeRef =
+            AccessTools.FieldRefAccess<PowerSupply, float>("maxCharge");
+        private static readonly AccessTools.FieldRef<PowerSupply, float> ExtraCapacitanceRef =
+            AccessTools.FieldRefAccess<PowerSupply, float>("extraCapacitance");
+
         // The local aircraft's power supply, republished every Update; null when ECM is off or we
         // are not in a flight. Read by PowerSupplyPatch below.
         private static PowerSupply _localPower;
@@ -140,19 +153,23 @@ namespace InfiniteAmmoBepInEx
                 // than the cached Ammo field, so this needs no AccountAmmo pre-pass.
                 bool cargoAloft = false;
                 foreach (var s in aircraft.weaponStations)
-                    if (s != null && s.Cargo && s.GetAmmoLoaded() > 0) { cargoAloft = true; break; }
+                    if (IsPodStation(s) && s.GetAmmoLoaded() > 0) { cargoAloft = true; break; }
 
                 foreach (var ws in aircraft.weaponStations)
                 {
-                    // Cargo stations are NOT skipped: a dropped ammo box / pod is a MountedCargo
-                    // (a Weapon), and its Rearm override re-enables the jettisoned GameObject and
-                    // restores the hardpoint's mass/drag/RCS. Skipping them was why droppables
-                    // never came back. It ignores the ammo count and only acts `if (fired)`, so
-                    // whatever deficit we pass through is harmless.
+                    // Pod stations are NOT skipped: a dropped ammo box / pod is a MountedUnit
+                    // (MountedCargo before v0.35), and its Rearm override re-enables the jettisoned
+                    // GameObject and restores the hardpoint's mass/drag/RCS. Skipping them was why
+                    // droppables never came back. It ignores the ammo count and only acts
+                    // `if (fired)`, so whatever deficit we pass through is harmless.
+                    // Internal cargo bays (UnitCargo, new in v0.35) inherit the empty Weapon.Rearm,
+                    // so they are refilled by RefillBay instead.
                     // Note: jettisoned drop TANKS are not stations at all (FuelTank MonoBehaviours
                     // in aircraft.fuelTanks) — once released they are gone, and the fuel path just
                     // refills whichever tanks remain on the airframe.
                     if (ws == null) continue;
+                    bool pods = IsPodStation(ws);
+                    bool bay = IsBayStation(ws);
 
                     // WeaponStation.Ammo/FullAmmo are CACHED ints. The game only recomputes them
                     // (via AccountAmmo) for a station that is actively firing or selected — and on
@@ -166,8 +183,9 @@ namespace InfiniteAmmoBepInEx
 
                     // Cargo deliberately ignores KeepConsumablesTopped — topping it up mid-salvo is
                     // exactly the collision above.
-                    bool needs = ws.Cargo
-                        ? !cargoAloft
+                    // Bays only refill once empty: RefillBay repacks the whole bay.
+                    bool needs = pods ? !cargoAloft
+                        : bay ? ws.Ammo <= 0
                         : (_keepTopped.Value ? ws.Ammo < ws.FullAmmo : ws.Ammo <= 0);
                     if (!needs)
                     {
@@ -178,7 +196,7 @@ namespace InfiniteAmmoBepInEx
 
                     string weaponName = WeaponName(ws);
                     float timer;
-                    if (ws.Cargo)
+                    if (pods || bay)
                     {
                         // Cargo never rearms instantly and does not follow the global ReloadTimer —
                         // it needs separation time. An explicit per-type entry still wins.
@@ -195,6 +213,12 @@ namespace InfiniteAmmoBepInEx
                         continue;
 
                     int before = ws.Ammo;
+                    if (bay)
+                    {
+                        RefillBay(ws);
+                        Verbose($"Refilled {aircraft.definition.name}'s {weaponName} bay ({before}/{ws.FullAmmo} -> {ws.Ammo})");
+                        continue;
+                    }
                     // Game v0.34.0 changed Rearm() -> Rearm(int ammoToRearm). The arg is a QUANTITY
                     // TO ADD, not a target, and the belt-gun path does `ammo + ammoToRearm` with no
                     // clamp to capacity — so pass the deficit. Passing FullAmmo overfills any station
@@ -206,23 +230,14 @@ namespace InfiniteAmmoBepInEx
                     // that ever actually matters.
                     ws.Rearm(ws.FullAmmo - before);
 
-                    // Cargo needs two things the game's own Rearm never does. MountedCargo.Rearm
-                    // only re-enables the GameObject, clears `fired` and restores the hardpoint's
-                    // mass/drag/RCS — which is why the pods come back but stay unusable:
-                    //
-                    //  1. MountedCargo.Fire() sets `ammo = 0` and Rearm never puts it back.
-                    //     AccountAmmo() sums the raw `ammo` FIELD, so the station still reports
-                    //     Ammo == 0 and WeaponStation.Ready() (which requires Ammo > 0) refuses it.
-                    //     GetAmmoLoaded() IS overridden correctly (fired ? 0 : 1) — re-derive from it.
-                    //  2. WeaponStation.LaunchMount fires Weapons[weaponIndex] then increments, and
-                    //     bails outright once weaponIndex >= Weapons.Count. WeaponStation.Rearm only
-                    //     rewinds that cursor inside its MountedMissile branch — cargo takes the
-                    //     other branch, so the cursor stays parked past the end and no further drop
-                    //     ever reaches a weapon. This is the one that made cargo single-use.
-                    bool restoredCargo = false;
-                    foreach (var w in ws.Weapons)
-                        if (w is MountedCargo) { w.ammo = w.GetAmmoLoaded(); restoredCargo = true; }
-                    if (restoredCargo)
+                    // Pods need one thing the game's own Rearm never does: WeaponStation.LaunchMount
+                    // fires Weapons[weaponIndex] then increments, and bails outright once
+                    // weaponIndex >= Weapons.Count. WeaponStation.Rearm only rewinds that cursor
+                    // inside its MountedMissile branch — pods take the other branch, so the cursor
+                    // stays parked past the end and no further drop ever reaches a weapon. This is
+                    // what made cargo single-use. (Before v0.35, Rearm also left the pod's `ammo` at
+                    // 0; MountedUnit.Rearm now restores it.)
+                    if (pods)
                     {
                         // weaponIndex is private; Rearm restored every pod, so 0 is always correct here.
                         WeaponIndexField?.SetValue(ws, 0);
@@ -355,6 +370,37 @@ namespace InfiniteAmmoBepInEx
             => (ws != null && ws.WeaponInfo != null && !string.IsNullOrEmpty(ws.WeaponInfo.weaponName))
                 ? ws.WeaponInfo.weaponName : "Unknown";
 
+        // A station of droppable pods/ammo boxes. Keyed on the weapon type rather than
+        // WeaponStation.Cargo, which since v0.35 marks internal UnitCargo bays.
+        private static bool IsPodStation(WeaponStation ws)
+            => ws != null && ws.Weapons.Count > 0 && ws.Weapons[0] is MountedUnit;
+
+        // An internal cargo bay (v0.35+): carries vehicles/containers deployed off a ramp.
+        private static bool IsBayStation(WeaponStation ws)
+            => ws != null && ws.Weapons.Count > 0 && ws.Weapons[0] is UnitCargo;
+
+        // UnitCargo keeps the loadout's unit list (cargoUnits) after deploying — DeployNext only
+        // drops the CarriedUnit — so the bay is rebuilt from it the same way SpawnFromLoadout fills
+        // it: Clear, TryAddUnit each, then the private UpdateAmmo. Clear only destroys units still
+        // aboard, so a unit mid-deploy (already detached from the list) is untouched.
+        private static void RefillBay(WeaponStation ws)
+        {
+            foreach (var w in ws.Weapons)
+            {
+                if (!(w is UnitCargo bay) || bay.GetAmmoLoaded() > 0) continue;
+                var units = new List<UnitDefinition>(bay.GetCargoDefinitions());
+                if (units.Count == 0) continue;
+                bay.Clear(notify: false);
+                foreach (var unit in units) bay.TryAddUnit(unit);
+                if (UpdateBayAmmo != null) UpdateBayAmmo.Invoke(bay, null);
+                else bay.ammo = bay.GetFullAmmo();
+            }
+            // LaunchMount's cargo loop walked weaponIndex past every emptied bay.
+            WeaponIndexField?.SetValue(ws, 0);
+            ws.AccountAmmo();
+            ws.Updated();
+        }
+
         private static string CmName(Countermeasure cm)
             => (cm != null && !string.IsNullOrEmpty(cm.displayName)) ? cm.displayName : "Unknown";
 
@@ -445,7 +491,7 @@ namespace InfiniteAmmoBepInEx
             private static void Prefix(PowerSupply __instance)
             {
                 if (_localPower != null && ReferenceEquals(__instance, _localPower))
-                    __instance.SetFullyCharged();
+                    ChargeRef(__instance) = MaxChargeRef(__instance) + ExtraCapacitanceRef(__instance);
             }
         }
     }
