@@ -3,7 +3,7 @@
 All notable changes to Infinite Ammo. Versions are the `PluginVersion` in `InfiniteAmmoPlugin.cs`
 (the single source of truth); each release is published via `release.ps1`.
 
-## Unreleased
+## 1.5.0
 
 - **Fixes the mod being completely dead on Nuclear Option v0.35.** v0.35 renamed `MountedCargo`
   to `MountedUnit`, so `Update` referenced a type that no longer exists and threw a
