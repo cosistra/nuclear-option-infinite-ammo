@@ -42,6 +42,16 @@ namespace InfiniteAmmoBepInEx
             typeof(WeaponStation).GetField("weaponIndex",
                 System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
 
+        // Per-station time at which a fired JATO may be rearmed (end of its burn).
+        private readonly Dictionary<WeaponStation, float> _jatoDeadlines = new Dictionary<WeaponStation, float>();
+
+        private static readonly System.Reflection.FieldInfo JatoIgnitionDelayField =
+            typeof(MountedJATO).GetField("ignitionDelay",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        private static readonly System.Reflection.FieldInfo JatoBurnTimeField =
+            typeof(MountedJATO).GetField("burnTime",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+
         // UnitCargo.UpdateAmmo is private; it syncs `ammo` and the HUD's shownDefinition.
         private static readonly System.Reflection.MethodInfo UpdateBayAmmo =
             AccessTools.Method(typeof(UnitCargo), "UpdateAmmo");
@@ -124,6 +134,7 @@ namespace InfiniteAmmoBepInEx
             {
                 _weaponDeadlines.Clear();
                 _cmDeadlines.Clear();
+                _jatoDeadlines.Clear();
             }
         }
 
@@ -219,6 +230,16 @@ namespace InfiniteAmmoBepInEx
                         Verbose($"Refilled {aircraft.definition.name}'s {weaponName} bay ({before}/{ws.FullAmmo} -> {ws.Ammo})");
                         continue;
                     }
+                    // JATO: MountedJATO.Rearm sets fired=false and ammo=1, so rearming it while its
+                    // Thrust coroutine is still burning restarts the rocket and the boost never ends.
+                    // Rearm it only once the burn is over (ignition delay + burn time + margin).
+                    if (HasWeaponType<MountedJATO>(ws))
+                    {
+                        HandleJato(ws);
+                        _weaponDeadlines.Remove(ws);
+                        continue;
+                    }
+
                     // Game v0.34.0 changed Rearm() -> Rearm(int ammoToRearm). The arg is a QUANTITY
                     // TO ADD, not a target, and the belt-gun path does `ammo + ammoToRearm` with no
                     // clamp to capacity — so pass the deficit. Passing FullAmmo overfills any station
@@ -283,6 +304,7 @@ namespace InfiniteAmmoBepInEx
             // WeaponStation is a plain (non-Unity) class, so detect it by absence from the live list;
             // Countermeasure is a Component, so a destroyed one reads == null via Unity's override.
             PruneAbsent(_weaponDeadlines, aircraft.weaponStations);
+            PruneAbsent(_jatoDeadlines, aircraft.weaponStations);
             PruneDead(_cmDeadlines);
 
             // --- Fuel ---
@@ -430,6 +452,63 @@ namespace InfiniteAmmoBepInEx
 
         // Returns true when the item should rearm THIS frame. timer<=0 fires immediately. Otherwise the
         // first dry frame arms a deadline and we wait it out; true once Time.time passes it (deadline cleared).
+        private static bool HasWeaponType<T>(WeaponStation ws) where T : Weapon
+        {
+            if (ws == null || ws.Weapons == null) return false;
+            foreach (var w in ws.Weapons)
+                if (w is T) return true;
+            return false;
+        }
+
+        private void HandleJato(WeaponStation ws)
+        {
+            if (JatoIgnitionDelayField == null || JatoBurnTimeField == null) return;
+
+            bool anyFired = false;
+            foreach (var w in ws.Weapons)
+            {
+                if (!(w is MountedJATO jato)) continue;
+                // Still armed (never fired / already refilled): nothing to do.
+                if (jato.GetAmmoLoaded() > 0)
+                {
+                    _jatoDeadlines.Remove(ws);
+                    return;
+                }
+                anyFired = true;
+            }
+
+            if (!anyFired) return;
+
+            if (!_jatoDeadlines.TryGetValue(ws, out float due))
+            {
+                float burn = 0f;
+                foreach (var w in ws.Weapons)
+                {
+                    if (!(w is MountedJATO jato)) continue;
+                    float delay = (float)JatoIgnitionDelayField.GetValue(jato);
+                    float duration = (float)JatoBurnTimeField.GetValue(jato);
+                    burn = Mathf.Max(burn, delay + duration);
+                }
+
+                float extra = ResolveTimer(_weaponTimers, WeaponTimerSection, WeaponName(ws));
+                // +0.5s margin so the last fixed step and particle shutdown finish before Rearm.
+                _jatoDeadlines[ws] = Time.time + burn + 0.5f + Mathf.Max(0f, extra);
+                return;
+            }
+
+            if (Time.time < due) return;
+
+            _jatoDeadlines.Remove(ws);
+            foreach (var w in ws.Weapons)
+                if (w is MountedJATO jato) jato.Rearm(1, ws);
+            WeaponIndexField?.SetValue(ws, 0);
+            ws.AssessAmmo();
+            ws.AccountAmmo();
+            ws.Reloading = false;
+            ws.Updated();
+            Verbose("JATO burn finished; rearmed " + WeaponName(ws) + ".");
+        }
+
         private static bool ReadyToRearm<T>(Dictionary<T, float> deadlines, T item, float timer)
         {
             if (timer <= 0f) return true;
