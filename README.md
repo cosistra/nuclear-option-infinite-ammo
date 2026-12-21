@@ -33,7 +33,8 @@ mod author explicitly warned against MP use.
 - **Restores dropped cargo** — jettisoned ammo boxes and pods come back on the pylon and can be
   released again, not just once. Cargo waits until every cargo station on the aircraft is clear and
   then holds for `CargoReloadDelay` (default 1 s), so a pod never respawns into the path of one
-  still queued behind it.
+  still queued behind it. Internal cargo bays (vehicles and containers deployed off the ramp or
+  airdropped) reload their full load once empty, after the same delay.
 - **Keeps the ECM capacitor at 100 %** — the jammer runs off the aircraft's electrical capacitor,
   which drains while you hold it and fades the jamming as it falls. The capacitor is pinned full,
   so ECM never runs down. The capacitor is shared, so other electrical systems stay supplied too.
